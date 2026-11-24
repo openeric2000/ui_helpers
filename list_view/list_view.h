@@ -1145,6 +1145,10 @@ private:
     bool m_thin_tracking_leave{};
     // 按住軌道空白處時連續翻頁（原生滑軌的行為）：按下去先翻一頁，過一小段延遲後每隔一下再翻一頁，直到滑塊追到游標底下或放開
     bool m_thin_track_holding{};
+    // 滑鼠離開後淡出（2026-11-24，跟資料夾樹的細捲軸同款）：從離開當下的不透明度與粗細，800 ms 等速退回平常的樣子
+    bool m_thin_fading{};
+    BYTE m_thin_fade_from{};
+    ULONGLONG m_thin_fade_start{};
 
     // 浮層（獨立的透明子視窗，滑軌畫在上面；說明見 list_view_scroll.cpp）
     struct ThinOverlayState {
@@ -1170,6 +1174,10 @@ private:
     void destroy_thin_overlay();
     void repeat_thin_track_page();
     void end_thin_track_hold();
+    [[nodiscard]] double thin_fade_progress() const;
+    [[nodiscard]] int thin_thumb_width() const;
+    void start_thin_fade();
+    void stop_thin_fade();
 
     void apply_thin_scrollbar_state();
     [[nodiscard]] bool is_vertical_scrollable() const;

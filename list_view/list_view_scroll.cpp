@@ -460,6 +460,12 @@ constexpr UINT_PTR thin_repeat_timer_id = 1;
 constexpr UINT thin_repeat_first_delay_ms = 400;
 constexpr UINT thin_repeat_interval_ms = 50;
 
+// 滑鼠離開後淡出（2026-11-24 使用者要 VS Code 捲軸那種慢慢退掉的感覺；原本是瞬間跳回平常的樣子）：
+// 跟 VS Code 一樣 800 ms、等速，約每 16 ms 重畫一次。資料夾樹（Album list 的 main_thin_scrollbar.cpp）用同樣的數值
+constexpr UINT_PTR thin_fade_timer_id = 2;
+constexpr ULONGLONG thin_fade_ms = 800;
+constexpr UINT thin_fade_tick_ms = 16;
+
 constexpr wchar_t thin_overlay_class_name[] = L"NocturneThinScrollbarOverlay";
 
 HINSTANCE get_this_module()
@@ -581,6 +587,7 @@ void ListView::apply_thin_scrollbar_state()
         return;
 
     end_thin_scrollbar_drag(true);
+    stop_thin_fade();
 
     m_thin_scrollbar_active = wanted;
     m_thin_near = false;
@@ -679,7 +686,7 @@ std::optional<ListView::ThinScrollbarGeometry> ListView::get_thin_scrollbar_geom
     const auto room = track_height - geometry.thumb_height;
     const auto offset = room > 0 ? static_cast<int>(static_cast<int64_t>(room) * position / geometry.position_range) : 0;
 
-    const auto width = scale_dpi_value(m_thin_near || m_thin_dragging ? thin_thumb_near_width : thin_thumb_rest_width);
+    const auto width = thin_thumb_width();
     const auto right = items_rect.right - scale_dpi_value(thin_thumb_right_inset);
 
     geometry.thumb = {right - width, items_rect.top + offset, right, items_rect.top + offset + geometry.thumb_height};
@@ -688,8 +695,57 @@ std::optional<ListView::ThinScrollbarGeometry> ListView::get_thin_scrollbar_geom
     return geometry;
 }
 
+// 淡出進度 0～1（等速）；沒在淡出時是 1
+double ListView::thin_fade_progress() const
+{
+    if (!m_thin_fading)
+        return 1.0;
+
+    return std::clamp(static_cast<double>(GetTickCount64() - m_thin_fade_start) / static_cast<double>(thin_fade_ms), 0.0, 1.0);
+}
+
+// 滑塊現在的寬度（實際像素）：靠近或拖曳中是粗的；淡出中跟著不透明度一起慢慢變細，結尾才不會一口氣從 10 px 跳回 4 px
+int ListView::thin_thumb_width() const
+{
+    const auto near_width = scale_dpi_value(thin_thumb_near_width);
+    const auto rest_width = scale_dpi_value(thin_thumb_rest_width);
+
+    if (m_thin_near || m_thin_dragging)
+        return near_width;
+
+    if (!m_thin_fading)
+        return rest_width;
+
+    return static_cast<int>(std::lround(near_width + (rest_width - near_width) * thin_fade_progress()));
+}
+
+// 從目前畫著的不透明度開始淡出到平常的值；本來就不比平常亮（或浮層沒顯示）就不用淡
+void ListView::start_thin_fade()
+{
+    if (!m_thin_overlay || !m_thin_overlay_shown || m_thin_overlay_state.alpha <= thin_alpha_rest)
+        return;
+
+    m_thin_fading = true;
+    m_thin_fade_from = m_thin_overlay_state.alpha;
+    m_thin_fade_start = GetTickCount64();
+    SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
+}
+
+void ListView::stop_thin_fade()
+{
+    if (!m_thin_fading)
+        return;
+
+    m_thin_fading = false;
+
+    if (m_thin_overlay)
+        KillTimer(m_thin_overlay, thin_fade_timer_id);
+}
+
 void ListView::destroy_thin_overlay()
 {
+    stop_thin_fade();
+
     if (m_thin_overlay) {
         DestroyWindow(m_thin_overlay);
         m_thin_overlay = nullptr;
@@ -708,9 +764,15 @@ void ListView::update_thin_overlay()
     if (!wnd || !m_initialised)
         return;
 
+    // 淡出時間到了就先結束（要在算位置之前：結束後滑塊回到平常的寬度）
+    if (m_thin_fading && GetTickCount64() - m_thin_fade_start >= thin_fade_ms)
+        stop_thin_fade();
+
     const auto geometry = m_thin_scrollbar_active ? get_thin_scrollbar_geometry() : std::nullopt;
 
     if (!geometry) {
+        stop_thin_fade();
+
         if (m_thin_overlay && m_thin_overlay_shown)
             ShowWindow(m_thin_overlay, SW_HIDE);
 
@@ -724,9 +786,15 @@ void ListView::update_thin_overlay()
         return;
 
     const auto colour = render_get_colour_data().m_text;
-    const BYTE alpha = m_thin_dragging || m_thin_thumb_hot ? thin_alpha_hot
-        : m_thin_near                                      ? thin_alpha_near
-                                                           : thin_alpha_rest;
+    BYTE alpha = thin_alpha_rest;
+
+    if (m_thin_dragging || m_thin_thumb_hot || m_thin_near) {
+        // 滑鼠又回來了：淡出中就立刻停掉
+        stop_thin_fade();
+        alpha = m_thin_dragging || m_thin_thumb_hot ? thin_alpha_hot : thin_alpha_near;
+    } else if (m_thin_fading) {
+        alpha = static_cast<BYTE>(std::lround(m_thin_fade_from + (thin_alpha_rest - m_thin_fade_from) * thin_fade_progress()));
+    }
 
     ThinOverlayState state{geometry->strip, geometry->thumb, colour, alpha};
 
@@ -902,6 +970,10 @@ void ListView::end_thin_scrollbar_drag(bool release_capture)
     const auto over_overlay = m_thin_overlay && m_thin_overlay_shown && GetWindowRect(m_thin_overlay, &overlay_rect)
         && PtInRect(&overlay_rect, pt);
 
+    // 放開時游標已經在滑軌外面：淡出（不是直接跳回去）
+    if (!over_overlay)
+        start_thin_fade();
+
     m_thin_near = false;
     m_thin_thumb_hot = false;
 
@@ -941,6 +1013,7 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
         m_thin_tracking_leave = false;
 
         if (!m_thin_dragging && (m_thin_near || m_thin_thumb_hot)) {
+            start_thin_fade();
             m_thin_near = false;
             m_thin_thumb_hot = false;
             update_thin_overlay();
@@ -976,6 +1049,11 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
         return 0;
     }
     case WM_TIMER:
+        if (wp == thin_fade_timer_id) {
+            update_thin_overlay();
+            return 0;
+        }
+
         if (wp == thin_repeat_timer_id && m_thin_track_holding) {
             SetTimer(wnd, thin_repeat_timer_id, thin_repeat_interval_ms, nullptr);
             repeat_thin_track_page();
