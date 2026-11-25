@@ -1124,6 +1124,8 @@ private:
     struct ThinScrollbarGeometry {
         RECT strip{};
         RECT thumb{};
+        // 滑塊實際要畫的寬度（可以有小數）；thumb 的左緣是它四捨五入後的結果，只拿來判斷位置
+        float thumb_width{};
         int track_top{};
         int track_height{};
         int thumb_height{};
@@ -1154,13 +1156,14 @@ private:
     struct ThinOverlayState {
         RECT strip{};
         RECT thumb{};
+        float thumb_width{};
         COLORREF colour{};
         BYTE alpha{};
 
         bool operator==(const ThinOverlayState& other) const
         {
-            return EqualRect(&strip, &other.strip) && EqualRect(&thumb, &other.thumb) && colour == other.colour
-                && alpha == other.alpha;
+            return EqualRect(&strip, &other.strip) && EqualRect(&thumb, &other.thumb) && thumb_width == other.thumb_width
+                && colour == other.colour && alpha == other.alpha;
         }
     };
 
@@ -1175,7 +1178,7 @@ private:
     void repeat_thin_track_page();
     void end_thin_track_hold();
     [[nodiscard]] double thin_fade_progress() const;
-    [[nodiscard]] int thin_thumb_width() const;
+    [[nodiscard]] float thin_thumb_width() const;
     void start_thin_fade();
     void stop_thin_fade();
 

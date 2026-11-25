@@ -506,27 +506,36 @@ private:
 };
 
 // 在預乘 ARGB 的緩衝區裡畫一個兩端全圓的膠囊（邊緣用涵蓋率做抗鋸齒）；涵蓋率為 0 的像素保留原值（alpha＝1 的吃滑鼠像素）
-void draw_pill(uint32_t* pixels, int buffer_width, const RECT& rc, COLORREF colour, BYTE alpha)
+// 範圍可以有小數（2026-11-25）：淡出中滑塊一邊變細，左緣那一格照涵蓋率慢慢變淡，不會每 0.1 秒左右整格跳一次（使用者錄影比 VS Code 覺得不順）
+void draw_pill(uint32_t* pixels, int buffer_width, int buffer_height, float left, float top, float right, float bottom,
+    COLORREF colour, BYTE alpha)
 {
-    const auto width = rc.right - rc.left;
-    const auto height = rc.bottom - rc.top;
+    const auto width = right - left;
+    const auto height = bottom - top;
 
-    if (width <= 0 || height <= 0 || alpha == 0)
+    if (width <= 0.f || height <= 0.f || alpha == 0)
         return;
 
     const auto red = GetRValue(colour);
     const auto green = GetGValue(colour);
     const auto blue = GetBValue(colour);
 
-    const auto half_width = static_cast<float>(width) * .5f;
-    const auto half_height = static_cast<float>(height) * .5f;
+    const auto half_width = width * .5f;
+    const auto half_height = height * .5f;
+    const auto centre_x = left + half_width;
+    const auto centre_y = top + half_height;
     const auto radius = std::min(half_width, half_height);
 
-    for (int y = 0; y < height; ++y) {
-        const auto py = std::abs(static_cast<float>(y) + .5f - half_height) - (half_height - radius);
+    const auto x_begin = std::max(0, static_cast<int>(std::floor(left)));
+    const auto x_end = std::min(buffer_width, static_cast<int>(std::ceil(right)));
+    const auto y_begin = std::max(0, static_cast<int>(std::floor(top)));
+    const auto y_end = std::min(buffer_height, static_cast<int>(std::ceil(bottom)));
 
-        for (int x = 0; x < width; ++x) {
-            const auto px = std::abs(static_cast<float>(x) + .5f - half_width) - (half_width - radius);
+    for (int y = y_begin; y < y_end; ++y) {
+        const auto py = std::abs(static_cast<float>(y) + .5f - centre_y) - (half_height - radius);
+
+        for (int x = x_begin; x < x_end; ++x) {
+            const auto px = std::abs(static_cast<float>(x) + .5f - centre_x) - (half_width - radius);
             // 圓角矩形的有號距離：邊界內為負；離邊界半個像素以內做線性過渡
             const auto distance
                 = std::hypot(std::max(px, 0.f), std::max(py, 0.f)) + std::min(std::max(px, py), 0.f) - radius;
@@ -537,7 +546,7 @@ void draw_pill(uint32_t* pixels, int buffer_width, const RECT& rc, COLORREF colo
                 continue;
 
             // UpdateLayeredWindow 要的是預乘的 ARGB
-            pixels[static_cast<size_t>(rc.top + y) * buffer_width + rc.left + x]
+            pixels[static_cast<size_t>(y) * buffer_width + x]
                 = (a << 24) | (((red * a + 127) / 255) << 16) | (((green * a + 127) / 255) << 8) | ((blue * a + 127) / 255);
         }
     }
@@ -686,10 +695,11 @@ std::optional<ListView::ThinScrollbarGeometry> ListView::get_thin_scrollbar_geom
     const auto room = track_height - geometry.thumb_height;
     const auto offset = room > 0 ? static_cast<int>(static_cast<int64_t>(room) * position / geometry.position_range) : 0;
 
-    const auto width = thin_thumb_width();
+    geometry.thumb_width = thin_thumb_width();
     const auto right = items_rect.right - scale_dpi_value(thin_thumb_right_inset);
 
-    geometry.thumb = {right - width, items_rect.top + offset, right, items_rect.top + offset + geometry.thumb_height};
+    geometry.thumb = {right - static_cast<int>(std::lround(geometry.thumb_width)), items_rect.top + offset, right,
+        items_rect.top + offset + geometry.thumb_height};
     geometry.strip = {items_rect.right - scale_dpi_value(thin_strip_width), items_rect.top, items_rect.right,
         items_rect.bottom};
     return geometry;
@@ -704,11 +714,12 @@ double ListView::thin_fade_progress() const
     return std::clamp(static_cast<double>(GetTickCount64() - m_thin_fade_start) / static_cast<double>(thin_fade_ms), 0.0, 1.0);
 }
 
-// 滑塊現在的寬度（實際像素）：靠近或拖曳中是粗的；淡出中跟著不透明度一起慢慢變細，結尾才不會一口氣從 10 px 跳回 4 px
-int ListView::thin_thumb_width() const
+// 滑塊現在的寬度（實際像素）：靠近或拖曳中是粗的；淡出中跟著不透明度一起慢慢變細，結尾才不會一口氣從 10 px 跳回 4 px。
+// 淡出中的寬度不取整數（2026-11-25）：取整數的話 125% 縮放下 13 px → 5 px 只有 8 階，每 0.1 秒左右縮一整格，看得出一階一階的
+float ListView::thin_thumb_width() const
 {
-    const auto near_width = scale_dpi_value(thin_thumb_near_width);
-    const auto rest_width = scale_dpi_value(thin_thumb_rest_width);
+    const auto near_width = static_cast<float>(scale_dpi_value(thin_thumb_near_width));
+    const auto rest_width = static_cast<float>(scale_dpi_value(thin_thumb_rest_width));
 
     if (m_thin_near || m_thin_dragging)
         return near_width;
@@ -716,7 +727,7 @@ int ListView::thin_thumb_width() const
     if (!m_thin_fading)
         return rest_width;
 
-    return static_cast<int>(std::lround(near_width + (rest_width - near_width) * thin_fade_progress()));
+    return near_width + (rest_width - near_width) * static_cast<float>(thin_fade_progress());
 }
 
 // 從目前畫著的不透明度開始淡出到平常的值；本來就不比平常亮（或浮層沒顯示）就不用淡
@@ -796,7 +807,7 @@ void ListView::update_thin_overlay()
         alpha = static_cast<BYTE>(std::lround(m_thin_fade_from + (thin_alpha_rest - m_thin_fade_from) * thin_fade_progress()));
     }
 
-    ThinOverlayState state{geometry->strip, geometry->thumb, colour, alpha};
+    ThinOverlayState state{geometry->strip, geometry->thumb, geometry->thumb_width, colour, alpha};
 
     if (m_thin_overlay && m_thin_overlay_shown && state == m_thin_overlay_state)
         return;
@@ -842,9 +853,10 @@ void ListView::update_thin_overlay()
     auto* pixels = static_cast<uint32_t*>(bits);
     std::fill_n(pixels, static_cast<size_t>(width) * height, 0x01000000u);
 
-    const RECT thumb_in_overlay{state.thumb.left - state.strip.left, state.thumb.top - state.strip.top,
-        state.thumb.right - state.strip.left, state.thumb.bottom - state.strip.top};
-    draw_pill(pixels, width, thumb_in_overlay, state.colour, state.alpha);
+    // 右緣固定，左緣照小數寬度往右收
+    const auto thumb_right = static_cast<float>(state.thumb.right - state.strip.left);
+    draw_pill(pixels, width, height, thumb_right - state.thumb_width, static_cast<float>(state.thumb.top - state.strip.top),
+        thumb_right, static_cast<float>(state.thumb.bottom - state.strip.top), state.colour, state.alpha);
 
     const auto screen_dc = wil::GetDC(nullptr);
     wil::unique_hdc memory_dc{CreateCompatibleDC(screen_dc.get())};
