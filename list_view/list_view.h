@@ -1147,10 +1147,20 @@ private:
     bool m_thin_tracking_leave{};
     // 按住軌道空白處時連續翻頁（原生滑軌的行為）：按下去先翻一頁，過一小段延遲後每隔一下再翻一頁，直到滑塊追到游標底下或放開
     bool m_thin_track_holding{};
-    // 滑鼠離開後淡出（2026-11-24，跟資料夾樹的細捲軸同款）：從離開當下的不透明度與粗細，800 ms 等速退回平常的樣子
+    // 滑鼠離開後淡出（2026-11-24，跟資料夾樹的細捲軸同款）：從離開當下的不透明度與粗細，等速退回平常的樣子（時間見 list_view_scroll.cpp）
     bool m_thin_fading{};
     BYTE m_thin_fade_from{};
+    float m_thin_fade_from_width{};
     ULONGLONG m_thin_fade_start{};
+    // 靠近的緩衝帶（2026-11-26）：游標進到清單右緣一段距離內就變粗（不是整個清單），離開才縮；變粗時 100 ms 淡入。
+    // 滑塊上與滑塊旁邊之間切換時，亮度也用同一個淡入慢慢過去
+    bool m_thin_in_zone{};
+    bool m_thin_was_engaged{};
+    BYTE m_thin_was_target{};
+    bool m_thin_appearing{};
+    BYTE m_thin_appear_from{};
+    float m_thin_appear_from_width{};
+    std::chrono::steady_clock::time_point m_thin_appear_start{};
 
     // 浮層（獨立的透明子視窗，滑軌畫在上面；說明見 list_view_scroll.cpp）
     struct ThinOverlayState {
@@ -1181,6 +1191,12 @@ private:
     [[nodiscard]] float thin_thumb_width() const;
     void start_thin_fade();
     void stop_thin_fade();
+    [[nodiscard]] bool is_thin_engaged() const;
+    [[nodiscard]] double thin_appear_progress() const;
+    void begin_thin_appear();
+    [[nodiscard]] bool is_pointer_in_thin_zone(bool already_in) const;
+    void note_thin_pointer();
+    void poll_thin_zone_pointer();
 
     void apply_thin_scrollbar_state();
     [[nodiscard]] bool is_vertical_scrollable() const;

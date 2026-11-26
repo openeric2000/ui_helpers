@@ -460,11 +460,21 @@ constexpr UINT_PTR thin_repeat_timer_id = 1;
 constexpr UINT thin_repeat_first_delay_ms = 400;
 constexpr UINT thin_repeat_interval_ms = 50;
 
-// 滑鼠離開後淡出（2026-11-24 使用者要 VS Code 捲軸那種慢慢退掉的感覺；原本是瞬間跳回平常的樣子）：
-// 跟 VS Code 一樣 800 ms、等速，約每 16 ms 重畫一次。資料夾樹（Album list 的 main_thin_scrollbar.cpp）用同樣的數值
+// 滑鼠離開後淡出（2026-11-24 使用者要 VS Code 捲軸那種慢慢退掉的感覺；原本是瞬間跳回平常的樣子）：等速，約每 16 ms 重畫一次。
+// 2026-11-26 從 800 ms 改成 400 ms，跟資料夾樹的直捲軸（Album list 的 main_thin_scrollbar.cpp）一樣
 constexpr UINT_PTR thin_fade_timer_id = 2;
-constexpr ULONGLONG thin_fade_ms = 800;
+constexpr ULONGLONG thin_fade_ms = 400;
 constexpr UINT thin_fade_tick_ms = 16;
+
+// 2026-11-26 使用者錄影：要碰到 16 DIP 的滑軌才變粗，往清單裡移幾 px 就開始縮，在邊界上晃會一直粗、縮來回。
+// 使用者不要整個清單都粗（太寬、一直都在），改成清單右緣 48 DIP 內就算靠近；離開要超過 64 DIP 才算（邊界上晃不會來回切換）。
+// 變粗、亮度切換都花 100 ms（跟資料夾樹一樣；用 steady_clock，GetTickCount64 的 15.6 ms 精度太粗）。
+// 子視窗之間移動會一直收到「離開」，所以離開緩衝帶不靠 TrackMouseEvent，改成在帶內時每 100 ms 看一次游標位置
+constexpr ULONGLONG thin_appear_ms = 100;
+constexpr int thin_zone_enter_width = 48;
+constexpr int thin_zone_leave_width = 64;
+constexpr UINT_PTR thin_zone_poll_timer_id = 3;
+constexpr UINT thin_zone_poll_ms = 100;
 
 constexpr wchar_t thin_overlay_class_name[] = L"NocturneThinScrollbarOverlay";
 
@@ -601,6 +611,9 @@ void ListView::apply_thin_scrollbar_state()
     m_thin_scrollbar_active = wanted;
     m_thin_near = false;
     m_thin_thumb_hot = false;
+    m_thin_in_zone = false;
+    m_thin_appearing = false;
+    m_thin_was_engaged = false;
 
     // 關掉就把浮層拿掉（再開時會重建）
     if (!wanted)
@@ -714,20 +727,118 @@ double ListView::thin_fade_progress() const
     return std::clamp(static_cast<double>(GetTickCount64() - m_thin_fade_start) / static_cast<double>(thin_fade_ms), 0.0, 1.0);
 }
 
-// 滑塊現在的寬度（實際像素）：靠近或拖曳中是粗的；淡出中跟著不透明度一起慢慢變細，結尾才不會一口氣從 10 px 跳回 4 px。
+// 滑塊現在的寬度（實際像素）：靠近或拖曳中是粗的（剛變粗的 100 ms 從原本的寬度長過去）；淡出中跟著不透明度一起慢慢變細，
+// 結尾才不會一口氣從 10 px 跳回 4 px。
 // 淡出中的寬度不取整數（2026-11-25）：取整數的話 125% 縮放下 13 px → 5 px 只有 8 階，每 0.1 秒左右縮一整格，看得出一階一階的
 float ListView::thin_thumb_width() const
 {
     const auto near_width = static_cast<float>(scale_dpi_value(thin_thumb_near_width));
     const auto rest_width = static_cast<float>(scale_dpi_value(thin_thumb_rest_width));
 
-    if (m_thin_near || m_thin_dragging)
+    if (is_thin_engaged()) {
+        if (m_thin_appearing)
+            return m_thin_appear_from_width + (near_width - m_thin_appear_from_width) * static_cast<float>(thin_appear_progress());
         return near_width;
+    }
 
     if (!m_thin_fading)
         return rest_width;
 
-    return near_width + (rest_width - near_width) * static_cast<float>(thin_fade_progress());
+    // 從開始淡出當下的寬度收回去（淡入到一半就離開時，不會先跳回最粗）
+    const auto from = m_thin_fade_from_width > 0.f ? m_thin_fade_from_width : near_width;
+    return from + (rest_width - from) * static_cast<float>(thin_fade_progress());
+}
+
+// 現在該不該是「粗的」樣子：游標在滑軌上、拖曳中，或在右緣的緩衝帶裡
+bool ListView::is_thin_engaged() const
+{
+    return m_thin_near || m_thin_dragging || m_thin_in_zone;
+}
+
+// 淡入進度 0～1（等速）；沒在淡入時是 1
+double ListView::thin_appear_progress() const
+{
+    if (!m_thin_appearing)
+        return 1.0;
+
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_thin_appear_start);
+    return std::clamp(elapsed.count() / static_cast<double>(thin_appear_ms), 0.0, 1.0);
+}
+
+// 從目前畫著的樣子（不透明度、寬度）開始過渡到該有的樣子：剛變粗，或滑塊上／滑塊旁邊之間切換時呼叫
+void ListView::begin_thin_appear()
+{
+    const auto rest_width = static_cast<float>(scale_dpi_value(thin_thumb_rest_width));
+    const auto shown = m_thin_overlay && m_thin_overlay_shown;
+
+    m_thin_appear_from = shown ? m_thin_overlay_state.alpha : thin_alpha_rest;
+    m_thin_appear_from_width = shown && m_thin_overlay_state.thumb_width > 0.f ? m_thin_overlay_state.thumb_width : rest_width;
+
+    stop_thin_fade();
+    m_thin_appearing = true;
+    m_thin_appear_start = std::chrono::steady_clock::now();
+
+    if (m_thin_overlay)
+        SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
+}
+
+// 游標在不在右緣的緩衝帶裡：x 在清單右緣往左 48 DIP 內（已經在帶內的話放寬到 64 DIP），y 在項目區的高度內；
+// 而且游標底下是 fb2k 自己的視窗（被別的程式蓋住就不算）
+bool ListView::is_pointer_in_thin_zone(bool already_in) const
+{
+    const auto wnd = get_wnd();
+
+    if (!wnd || !m_initialised)
+        return false;
+
+    POINT screen{};
+
+    if (!GetCursorPos(&screen))
+        return false;
+
+    POINT pt = screen;
+    ScreenToClient(wnd, &pt);
+
+    const auto items_rect = get_items_rect();
+    const auto zone_width = scale_dpi_value(already_in ? thin_zone_leave_width : thin_zone_enter_width);
+
+    if (pt.x < items_rect.right - zone_width || pt.x >= items_rect.right || pt.y < items_rect.top
+        || pt.y >= items_rect.bottom)
+        return false;
+
+    const auto under = WindowFromPoint(screen);
+    return under && GetAncestor(under, GA_ROOTOWNER) == GetAncestor(wnd, GA_ROOTOWNER);
+}
+
+// 清單或細滑軌收到滑鼠移動時呼叫：進到緩衝帶就變粗，開始每 100 ms 檢查有沒有離開
+void ListView::note_thin_pointer()
+{
+    if (!m_thin_scrollbar_active || m_thin_in_zone || !m_thin_overlay || !m_thin_overlay_shown)
+        return;
+
+    if (!is_pointer_in_thin_zone(false))
+        return;
+
+    m_thin_in_zone = true;
+    SetTimer(m_thin_overlay, thin_zone_poll_timer_id, thin_zone_poll_ms, nullptr);
+    update_thin_overlay();
+}
+
+void ListView::poll_thin_zone_pointer()
+{
+    if (m_thin_in_zone && is_pointer_in_thin_zone(true))
+        return;
+
+    m_thin_in_zone = false;
+
+    if (m_thin_overlay)
+        KillTimer(m_thin_overlay, thin_zone_poll_timer_id);
+
+    // 拖曳中、或游標正停在細滑軌上就等那邊結束時再淡出
+    if (!is_thin_engaged())
+        start_thin_fade();
+
+    update_thin_overlay();
 }
 
 // 從目前畫著的不透明度開始淡出到平常的值；本來就不比平常亮（或浮層沒顯示）就不用淡
@@ -737,7 +848,9 @@ void ListView::start_thin_fade()
         return;
 
     m_thin_fading = true;
+    m_thin_appearing = false;
     m_thin_fade_from = m_thin_overlay_state.alpha;
+    m_thin_fade_from_width = m_thin_overlay_state.thumb_width;
     m_thin_fade_start = GetTickCount64();
     SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
 }
@@ -765,6 +878,10 @@ void ListView::destroy_thin_overlay()
     m_thin_overlay_shown = false;
     m_thin_tracking_leave = false;
     m_thin_track_holding = false;
+    // 計時器跟著浮層一起沒了
+    m_thin_in_zone = false;
+    m_thin_appearing = false;
+    m_thin_was_engaged = false;
 }
 
 // 依目前的捲動範圍、位置與滑鼠狀態更新浮層：沒有可捲的內容就藏起來；內容沒變就什麼都不做
@@ -778,6 +895,19 @@ void ListView::update_thin_overlay()
     // 淡出時間到了就先結束（要在算位置之前：結束後滑塊回到平常的寬度）
     if (m_thin_fading && GetTickCount64() - m_thin_fade_start >= thin_fade_ms)
         stop_thin_fade();
+
+    // 剛變粗、或滑塊上／滑塊旁邊之間切換（目標亮度變了）的那一刻開始過渡（要在算位置之前：寬度跟著過渡）
+    const auto engaged = is_thin_engaged();
+    const BYTE target = m_thin_dragging || m_thin_thumb_hot ? thin_alpha_hot : thin_alpha_near;
+
+    if (engaged && (!m_thin_was_engaged || target != m_thin_was_target))
+        begin_thin_appear();
+
+    m_thin_was_engaged = engaged;
+    m_thin_was_target = target;
+
+    if (m_thin_appearing && !engaged)
+        m_thin_appearing = false;
 
     const auto geometry = m_thin_scrollbar_active ? get_thin_scrollbar_geometry() : std::nullopt;
 
@@ -799,10 +929,23 @@ void ListView::update_thin_overlay()
     const auto colour = render_get_colour_data().m_text;
     BYTE alpha = thin_alpha_rest;
 
-    if (m_thin_dragging || m_thin_thumb_hot || m_thin_near) {
+    if (engaged) {
         // 滑鼠又回來了：淡出中就立刻停掉
         stop_thin_fade();
-        alpha = m_thin_dragging || m_thin_thumb_hot ? thin_alpha_hot : thin_alpha_near;
+
+        if (m_thin_appearing) {
+            const auto t = thin_appear_progress();
+            alpha = static_cast<BYTE>(std::lround(m_thin_appear_from + (target - m_thin_appear_from) * t));
+
+            if (t >= 1.0) {
+                m_thin_appearing = false;
+
+                if (m_thin_overlay)
+                    KillTimer(m_thin_overlay, thin_fade_timer_id);
+            }
+        } else {
+            alpha = target;
+        }
     } else if (m_thin_fading) {
         alpha = static_cast<BYTE>(std::lround(m_thin_fade_from + (thin_alpha_rest - m_thin_fade_from) * thin_fade_progress()));
     }
@@ -821,6 +964,10 @@ void ListView::update_thin_overlay()
 
         SetWindowLongPtr(m_thin_overlay, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         m_thin_overlay_shown = false;
+
+        // 淡入在浮層還沒建立前就開始了：計時器現在才掛得上去
+        if (m_thin_appearing)
+            SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
     }
 
     const auto width = static_cast<int>(wil::rect_width(state.strip));
@@ -982,12 +1129,25 @@ void ListView::end_thin_scrollbar_drag(bool release_capture)
     const auto over_overlay = m_thin_overlay && m_thin_overlay_shown && GetWindowRect(m_thin_overlay, &overlay_rect)
         && PtInRect(&overlay_rect, pt);
 
-    // 放開時游標已經在滑軌外面：淡出（不是直接跳回去）
-    if (!over_overlay)
-        start_thin_fade();
-
     m_thin_near = false;
     m_thin_thumb_hot = false;
+
+    // 放開時游標還在緩衝帶裡就維持粗的（拖曳中游標跑出去過，輪詢可能已經停了，這裡重新接上）；已經離開就停掉輪詢
+    const auto still_in_zone = m_thin_scrollbar_active && is_pointer_in_thin_zone(true);
+
+    if (still_in_zone && !m_thin_in_zone && m_thin_overlay) {
+        m_thin_in_zone = true;
+        SetTimer(m_thin_overlay, thin_zone_poll_timer_id, thin_zone_poll_ms, nullptr);
+    } else if (!still_in_zone && m_thin_in_zone) {
+        m_thin_in_zone = false;
+
+        if (m_thin_overlay)
+            KillTimer(m_thin_overlay, thin_zone_poll_timer_id);
+    }
+
+    // 放開時游標已經在滑軌外面、也離開了緩衝帶：淡出（不是直接跳回去）
+    if (!over_overlay && !still_in_zone)
+        start_thin_fade();
 
     if (over_overlay && get_wnd()) {
         ScreenToClient(get_wnd(), &pt);
@@ -1018,6 +1178,7 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         }
 
+        note_thin_pointer();
         update_thin_scrollbar_hover(pt);
         return 0;
     }
@@ -1025,9 +1186,13 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
         m_thin_tracking_leave = false;
 
         if (!m_thin_dragging && (m_thin_near || m_thin_thumb_hot)) {
-            start_thin_fade();
             m_thin_near = false;
             m_thin_thumb_hot = false;
+
+            // 游標只是回到清單上（還在緩衝帶裡）就維持粗的，離開緩衝帶由輪詢負責淡出
+            if (!is_thin_engaged())
+                start_thin_fade();
+
             update_thin_overlay();
         }
 
@@ -1063,6 +1228,11 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
     case WM_TIMER:
         if (wp == thin_fade_timer_id) {
             update_thin_overlay();
+            return 0;
+        }
+
+        if (wp == thin_zone_poll_timer_id) {
+            poll_thin_zone_pointer();
             return 0;
         }
 

@@ -428,6 +428,8 @@ LRESULT ListView::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_MOUSEMOVE: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        // 細滑軌：游標進到右緣的緩衝帶就變粗（見 list_view_scroll.cpp）
+        note_thin_pointer();
         // 框選方框（自編版新增）：框選中由方框決定選取，取代原本的拖曳選取
         if (m_marquee_tracking) {
             update_marquee(pt);
