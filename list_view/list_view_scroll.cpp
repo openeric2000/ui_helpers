@@ -467,12 +467,13 @@ constexpr ULONGLONG thin_fade_ms = 400;
 constexpr UINT thin_fade_tick_ms = 16;
 
 // 2026-11-26 使用者錄影：要碰到 16 DIP 的滑軌才變粗，往清單裡移幾 px 就開始縮，在邊界上晃會一直粗、縮來回。
-// 使用者不要整個清單都粗（太寬、一直都在），改成清單右緣 48 DIP 內就算靠近；離開要超過 64 DIP 才算（邊界上晃不會來回切換）。
+// 使用者不要整個清單都粗（太寬、一直都在），改成清單右緣 88 DIP 內就算靠近（先試 48 DIP，使用者要拉到最右邊那欄「編解碼器」的寬度；
+// 用固定寬度，不跟著欄寬變，免得欄位一改就變成半個清單）；離開要超過 104 DIP 才算（邊界上晃不會來回切換）。
 // 變粗、亮度切換都花 100 ms（跟資料夾樹一樣；用 steady_clock，GetTickCount64 的 15.6 ms 精度太粗）。
 // 子視窗之間移動會一直收到「離開」，所以離開緩衝帶不靠 TrackMouseEvent，改成在帶內時每 100 ms 看一次游標位置
 constexpr ULONGLONG thin_appear_ms = 100;
-constexpr int thin_zone_enter_width = 48;
-constexpr int thin_zone_leave_width = 64;
+constexpr int thin_zone_enter_width = 88;
+constexpr int thin_zone_leave_width = 104;
 constexpr UINT_PTR thin_zone_poll_timer_id = 3;
 constexpr UINT thin_zone_poll_ms = 100;
 
@@ -782,7 +783,7 @@ void ListView::begin_thin_appear()
         SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
 }
 
-// 游標在不在右緣的緩衝帶裡：x 在清單右緣往左 48 DIP 內（已經在帶內的話放寬到 64 DIP），y 在項目區的高度內；
+// 游標在不在右緣的緩衝帶裡：x 在清單右緣往左 88 DIP 內（已經在帶內的話放寬到 104 DIP），y 在項目區的高度內；
 // 而且游標底下是 fb2k 自己的視窗（被別的程式蓋住就不算）
 bool ListView::is_pointer_in_thin_zone(bool already_in) const
 {
