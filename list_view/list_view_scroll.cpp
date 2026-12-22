@@ -460,11 +460,10 @@ constexpr UINT_PTR thin_repeat_timer_id = 1;
 constexpr UINT thin_repeat_first_delay_ms = 400;
 constexpr UINT thin_repeat_interval_ms = 50;
 
-// 滑鼠離開後淡出（2026-11-24 使用者要 VS Code 捲軸那種慢慢退掉的感覺；原本是瞬間跳回平常的樣子）：等速，約每 16 ms 重畫一次。
+// 滑鼠離開後淡出（2026-11-24 使用者要 VS Code 捲軸那種慢慢退掉的感覺；原本是瞬間跳回平常的樣子）：等速，
+// 每一格跟著螢幕更新走（thin_scrollbar_clock.h，2026-12-22；原本是 16 ms 的 SetTimer）。
 // 2026-11-26 從 800 ms 改成 400 ms，跟資料夾樹的直捲軸（Album list 的 main_thin_scrollbar.cpp）一樣
-constexpr UINT_PTR thin_fade_timer_id = 2;
 constexpr ULONGLONG thin_fade_ms = 400;
-constexpr UINT thin_fade_tick_ms = 16;
 
 // 2026-11-26 使用者錄影：要碰到 16 DIP 的滑軌才變粗，往清單裡移幾 px 就開始縮，在邊界上晃會一直粗、縮來回。
 // 使用者不要整個清單都粗（太寬、一直都在），改成清單右緣 88 DIP 內就算靠近（先試 48 DIP，使用者要拉到最右邊那欄「編解碼器」的寬度；
@@ -719,13 +718,14 @@ std::optional<ListView::ThinScrollbarGeometry> ListView::get_thin_scrollbar_geom
     return geometry;
 }
 
-// 淡出進度 0～1（等速）；沒在淡出時是 1
+// 淡出進度 0～1（等速）；沒在淡出時是 1。用 steady_clock：GetTickCount64 約 15.6 ms 才跳一次，每格都畫也只會有約 64 種樣子
 double ListView::thin_fade_progress() const
 {
     if (!m_thin_fading)
         return 1.0;
 
-    return std::clamp(static_cast<double>(GetTickCount64() - m_thin_fade_start) / static_cast<double>(thin_fade_ms), 0.0, 1.0);
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_thin_fade_start);
+    return std::clamp(elapsed.count() / static_cast<double>(thin_fade_ms), 0.0, 1.0);
 }
 
 // 滑塊現在的寬度（實際像素）：靠近或拖曳中是粗的（剛變粗的 100 ms 從原本的寬度長過去）；淡出中跟著不透明度一起慢慢變細，
@@ -778,9 +778,7 @@ void ListView::begin_thin_appear()
     stop_thin_fade();
     m_thin_appearing = true;
     m_thin_appear_start = std::chrono::steady_clock::now();
-
-    if (m_thin_overlay)
-        SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
+    m_thin_clock.ensure(m_thin_overlay);
 }
 
 // 游標在不在右緣的緩衝帶裡：x 在清單右緣往左 88 DIP 內（已經在帶內的話放寬到 104 DIP），y 在項目區的高度內；
@@ -852,24 +850,20 @@ void ListView::start_thin_fade()
     m_thin_appearing = false;
     m_thin_fade_from = m_thin_overlay_state.alpha;
     m_thin_fade_from_width = m_thin_overlay_state.thumb_width;
-    m_thin_fade_start = GetTickCount64();
-    SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
+    m_thin_fade_start = std::chrono::steady_clock::now();
+    m_thin_clock.ensure(m_thin_overlay);
 }
 
+// 只改狀態，時脈由 on_thin_overlay_message 停（接著要變粗時就不用停了再開）
 void ListView::stop_thin_fade()
 {
-    if (!m_thin_fading)
-        return;
-
     m_thin_fading = false;
-
-    if (m_thin_overlay)
-        KillTimer(m_thin_overlay, thin_fade_timer_id);
 }
 
 void ListView::destroy_thin_overlay()
 {
     stop_thin_fade();
+    m_thin_clock.stop();
 
     if (m_thin_overlay) {
         DestroyWindow(m_thin_overlay);
@@ -894,7 +888,7 @@ void ListView::update_thin_overlay()
         return;
 
     // 淡出時間到了就先結束（要在算位置之前：結束後滑塊回到平常的寬度）
-    if (m_thin_fading && GetTickCount64() - m_thin_fade_start >= thin_fade_ms)
+    if (m_thin_fading && thin_fade_progress() >= 1.0)
         stop_thin_fade();
 
     // 剛變粗、或滑塊上／滑塊旁邊之間切換（目標亮度變了）的那一刻開始過渡（要在算位置之前：寬度跟著過渡）
@@ -914,6 +908,7 @@ void ListView::update_thin_overlay()
 
     if (!geometry) {
         stop_thin_fade();
+        m_thin_appearing = false;
 
         if (m_thin_overlay && m_thin_overlay_shown)
             ShowWindow(m_thin_overlay, SW_HIDE);
@@ -938,12 +933,8 @@ void ListView::update_thin_overlay()
             const auto t = thin_appear_progress();
             alpha = static_cast<BYTE>(std::lround(m_thin_appear_from + (target - m_thin_appear_from) * t));
 
-            if (t >= 1.0) {
+            if (t >= 1.0)
                 m_thin_appearing = false;
-
-                if (m_thin_overlay)
-                    KillTimer(m_thin_overlay, thin_fade_timer_id);
-            }
         } else {
             alpha = target;
         }
@@ -966,9 +957,9 @@ void ListView::update_thin_overlay()
         SetWindowLongPtr(m_thin_overlay, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         m_thin_overlay_shown = false;
 
-        // 淡入在浮層還沒建立前就開始了：計時器現在才掛得上去
+        // 淡入在浮層還沒建立前就開始了：時脈現在才有視窗可以送
         if (m_thin_appearing)
-            SetTimer(m_thin_overlay, thin_fade_timer_id, thin_fade_tick_ms, nullptr);
+            m_thin_clock.ensure(m_thin_overlay);
     }
 
     const auto width = static_cast<int>(wil::rect_width(state.strip));
@@ -1165,6 +1156,20 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
         return POINT{GET_X_LPARAM(l) + m_thin_overlay_state.strip.left, GET_Y_LPARAM(l) + m_thin_overlay_state.strip.top};
     };
 
+    // 動畫的一格（跟著螢幕更新率）。時脈只在這裡停：沒在變粗、也沒在淡出就停，中途取消的動畫也會在下一格停掉
+    if (msg == ThinScrollbarClock::message()) {
+        if (m_thin_clock.active()) {
+            update_thin_overlay();
+
+            if (!m_thin_appearing && !m_thin_fading)
+                m_thin_clock.stop();
+
+            m_thin_clock.frame_done();
+        }
+
+        return 0;
+    }
+
     switch (msg) {
     case WM_SETCURSOR: {
         static const auto cursor = LoadCursor(nullptr, IDC_ARROW);
@@ -1227,11 +1232,6 @@ LRESULT ListView::on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM 
         return 0;
     }
     case WM_TIMER:
-        if (wp == thin_fade_timer_id) {
-            update_thin_overlay();
-            return 0;
-        }
-
         if (wp == thin_zone_poll_timer_id) {
             poll_thin_zone_pointer();
             return 0;

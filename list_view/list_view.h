@@ -4,6 +4,7 @@
 #include "list_view_renderer.h"
 #include "../scroll.h"
 #include "../drag_image_d2d.h"
+#include "thin_scrollbar_clock.h"
 
 namespace uih {
 
@@ -1151,7 +1152,7 @@ private:
     bool m_thin_fading{};
     BYTE m_thin_fade_from{};
     float m_thin_fade_from_width{};
-    ULONGLONG m_thin_fade_start{};
+    std::chrono::steady_clock::time_point m_thin_fade_start{};
     // 靠近的緩衝帶（2026-11-26）：游標進到清單右緣一段距離內就變粗（不是整個清單），離開才縮；變粗時 100 ms 淡入。
     // 滑塊上與滑塊旁邊之間切換時，亮度也用同一個淡入慢慢過去
     bool m_thin_in_zone{};
@@ -1180,6 +1181,8 @@ private:
     HWND m_thin_overlay{};
     bool m_thin_overlay_shown{};
     ThinOverlayState m_thin_overlay_state{};
+    // 變粗與淡出共用的時脈，訊息送給浮層
+    ThinScrollbarClock m_thin_clock;
 
     static LRESULT CALLBACK s_thin_overlay_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT on_thin_overlay_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
