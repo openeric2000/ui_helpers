@@ -207,7 +207,10 @@ void ListView::set_sort_column(std::optional<size_t> index, bool b_direction)
     HDITEM hdi{};
     hdi.mask = HDI_FORMAT;
 
-    for (const auto iter_index : std::views::iota(0, gsl::narrow<int>(m_columns.size()))) {
+    // 有縮排欄時標題列比 m_columns 多一格，少算的話最後一欄的箭頭不會出現、也不會清掉
+    const auto header_item_count = gsl::narrow<int>(m_columns.size()) + (m_have_indent_column ? 1 : 0);
+
+    for (const auto iter_index : std::views::iota(0, header_item_count)) {
         Header_GetItem(m_wnd_header, iter_index, &hdi);
         const auto old_fmt = hdi.fmt;
         hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
