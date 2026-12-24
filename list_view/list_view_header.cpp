@@ -123,6 +123,12 @@ void ListView::create_header()
                             return 0;
                         }
                         break;
+                    case WM_PAINT:
+                        // 每次都整條重畫。只重畫一部分時（例如換資料夾清掉排序箭頭，只畫那一欄加左邊 1 px），
+                        // hide_header_item_dividers 讀不到左邊那欄正中間的顏色，分隔線就留在畫面上。
+                        // 要在 BeginPaint 之前擴大，這次就會畫到整條，不會先閃一下線
+                        InvalidateRect(wnd, nullptr, TRUE);
+                        break;
                     }
                     return {};
                 });
